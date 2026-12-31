@@ -3,10 +3,10 @@
  * 100% 使用「繁體中文（台灣）」進行程式碼邏輯註解與使用者提示。
  */
 
-// --- 📢 管理者設定區 (預設雲端連結) ---
-// 💡 您可以將在 Google Sheet 產生的 CSV 連結填寫在下方雙引號中做為「預設網址」！
-// 這樣一來，所有員工的手機第一次點開網頁，完全不需要貼上網址，就能直接自動同步您的排班表！
-const DEFAULT_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTTH_CEEBRYiWoKSC28uXLf6m_svyJ-iTimxeY7mj-BgiLhewfvkw_VTgXXKAaJxIMsJyFd7C14VC3Y/pub?gid=1383763028&single=true&output=csv";
+// 正式清房表已開放持連結者唯讀。整份取得才能同時讀元旦和前一年 12/31。
+const WORKBOOK_URL = 'https://docs.google.com/spreadsheets/d/1Oqcy5iB5PuJ4VO8zOxY1cJEMJPzJpt7D73ene3dAs7A';
+const DEFAULT_SHEET_URL = WORKBOOK_URL + '/export?format=ods';
+const LEGACY_PUBLISHED_PATH = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTTH_CEEBRYiWoKSC28uXLf6m_svyJ-iTimxeY7mj-BgiLhewfvkw_VTgXXKAaJxIMsJyFd7C14VC3Y/pub';
 
 // --- 🔒 安全寫入設定區 (GAS 雲端寫入網址) ---
 // 💡 請部署好 Google Apps Script 網頁應用程式後，將產生的「網頁應用程式網址」填在下方！
@@ -14,11 +14,15 @@ const DEFAULT_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTTH_CE
 const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxoIx6xu3U_0W1I8KVXudjQBVHtrzDMckm1xYnSCRATlCS-5sfzJqyQwaqwoUR-phGB/exec";
 
 // --- 全域變數定義 ---
-let rawSheetData = "";      // 儲存從 Google Sheet 抓取或 Demo 的原始文字 (CSV/TSV 格式)
-let currentSelectedDate = new Date(); // 當前瀏覽的日期，預設為今天
-let parsedSchedule = {};    // 解析後的排班資料結構
-let availableHousekeepers = new Set(); // 所有排班表內出現的房務員名字
-let isMonthlyView = false;   // 標記當前是否為「月總覽看板」視圖
+let currentSelectedDate = taipeiToday();
+let lastToday = formatDateToYYYYMMDD(currentSelectedDate);
+let schedules = new Map(); // 西元年 → 月份、日期與房務人員
+let availableHousekeepers = new Set();
+let isMonthlyView = false;
+let isDemo = false;
+let requestId = 0;
+let syncError = '';
+let loading = false;
 
 // 莫蘭迪示範排班資料 (以 CSV 格式編寫，方便使用者在未串接時直接預覽功能)
 const DEMO_CSV_DATA = `2026	更新日期												5/28																		
@@ -116,17 +120,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // 初始化 Lucide 圖標
   lucide.createIcons();
 
-  // 從 LocalStorage 載入已儲存的 Google Sheet 連結，若無則讀取預設寫死的雲端網址
-  const savedUrl = localStorage.getItem('google_sheet_csv_url') || DEFAULT_CSV_URL;
-
-  const hasConfiguredUrl = savedUrl && savedUrl !== "您的_GOOGLE_SHEET_CSV_發佈網址_填在這裡" && savedUrl.trim() !== "";
-
-  if (hasConfiguredUrl) {
-    inputSheetUrlEl.value = savedUrl;
-    fetchGoogleSheetData(savedUrl);
-  } else {
-    showStateMessage('start');
-  }
+  inputSheetUrlEl.value = configuredSource();
+  fetchGoogleSheetData(inputSheetUrlEl.value);
 
   // 綁定事件監聽器
   btnSettingsToggleEl.addEventListener('click', openSettings);
@@ -142,7 +137,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // 日/月 看板切換按鈕
   btnMonthlyToggleEl.addEventListener('click', () => toggleViewMode());
-  monthlyMonthSelectEl.addEventListener('change', renderMonthlyOverview);
+  monthlyMonthSelectEl.addEventListener('change', () => {
+    const [year, month] = monthlyMonthSelectEl.value.split('-').map(Number);
+    currentSelectedDate = new Date(year, month - 1, 1);
+    refreshView();
+  });
   if (monthlyHousekeeperSelectEl) {
     monthlyHousekeeperSelectEl.addEventListener('change', renderMonthlyOverview);
   }
@@ -154,9 +153,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // 日期選擇器變更事件
   datePickerEl.addEventListener('change', (e) => {
     if (e.target.value) {
-      currentSelectedDate = new Date(e.target.value);
-      updateDateDisplay();
-      renderTodayDashboard();
+      currentSelectedDate = new Date(e.target.value + 'T00:00:00');
+      refreshView();
     }
   });
 
@@ -199,19 +197,26 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 設定日期選擇器預設最大最小值
-  const todayStr = formatDateToYYYYMMDD(currentSelectedDate);
-  datePickerEl.value = todayStr;
   updateDateDisplay();
 
-  // 啟動背景自動同步定時器：每隔 5 分鐘自動在背景靜默同步一次最新雲端資料
-  setInterval(() => {
-    const savedUrl = localStorage.getItem('google_sheet_csv_url') || DEFAULT_CSV_URL;
-    const hasConfiguredUrl = savedUrl && savedUrl !== "您的_GOOGLE_SHEET_CSV_發佈網址_填在這裡" && savedUrl.trim() !== "";
-    if (hasConfiguredUrl) {
-      fetchGoogleSheetData(savedUrl, true);
+  // 停在「今天」時跟著台灣日期換日，查閱其他日期或正在編輯時不跳走。
+  function followToday() {
+    const today = taipeiToday();
+    if (isDemo || !editRoomModalEl.classList.contains('hidden')) return;
+    const todayKey = formatDateToYYYYMMDD(today);
+    if (todayKey !== lastToday && formatDateToYYYYMMDD(currentSelectedDate) === lastToday) {
+      currentSelectedDate = today;
+      refreshView();
     }
-  }, 300000); // 300,000 毫秒 = 5 分鐘
+    lastToday = todayKey;
+  }
+  setInterval(followToday, 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) followToday();
+  });
+  setInterval(() => {
+    if (!isDemo && !loading) fetchGoogleSheetData(configuredSource(), true);
+  }, 300000);
 });
 
 // --- 顯示 Toast 提示訊息 ---
@@ -246,8 +251,7 @@ function updateDateDisplay() {
 // --- 日期加減切換 ---
 function changeDate(daysOffset) {
   currentSelectedDate.setDate(currentSelectedDate.getDate() + daysOffset);
-  updateDateDisplay();
-  renderTodayDashboard();
+  refreshView();
 }
 
 // --- 開關設定抽屜 ---
@@ -275,16 +279,18 @@ function saveSettings() {
   localStorage.setItem('google_sheet_csv_url', url);
   showToast('💾 設定已儲存，開始同步資料...');
   closeSettings();
-  fetchGoogleSheetData(url);
+  fetchGoogleSheetData(configuredSource());
 }
 
 // --- 清除 Google Sheet 設定 ---
 function clearSettings() {
   localStorage.removeItem('google_sheet_csv_url');
   inputSheetUrlEl.value = "";
-  rawSheetData = "";
-  parsedSchedule = {};
-  availableHousekeepers.clear();
+  ++requestId;
+  loading = isDemo = false;
+  syncError = '';
+  schedules.clear();
+  refreshView();
 
   showToast('🗑️ 設定已清除！');
   closeSettings();
@@ -292,28 +298,21 @@ function clearSettings() {
   updateSyncStatus('error', '未設定試算表連結');
 }
 
-// --- 載入示範資料 ---
+// 示範資料只在本機使用，不把模擬操作寫回正式清房表。
 function loadDemoData() {
-  rawSheetData = DEMO_CSV_DATA;
-  showToast('✨ 已載入 2026 年 5 月份莫蘭迪示範資料！');
-  parseCSVToSchedule(rawSheetData);
+  ++requestId;
+  loading = false;
+  syncError = '';
+  isDemo = true;
+  schedules = readSingleYear(DEMO_CSV_DATA);
+  currentSelectedDate = new Date(2026, 4, 28);
+  refreshView();
   updateSyncStatus('success', '目前使用示範資料');
-
-  // 設定時間為示範資料有的 2026-05-28，方便使用者看得到內容
-  currentSelectedDate = new Date('2026-05-28');
-  updateDateDisplay();
-  renderTodayDashboard();
+  showToast('✨ 已載入 2026 年 5 月份示範資料！');
 }
 
-// --- 手動同步按鈕邏輯 ---
 function triggerManualSync() {
-  const savedUrl = localStorage.getItem('google_sheet_csv_url');
-  if (savedUrl) {
-    fetchGoogleSheetData(savedUrl);
-  } else {
-    showToast('⚠️ 請先點擊右上角設定 Google Sheet CSV 連結！');
-    openSettings();
-  }
+  fetchGoogleSheetData(configuredSource());
 }
 
 // --- 更新同步狀態燈號 ---
@@ -342,110 +341,189 @@ function updateSyncStatus(type, message) {
   lucide.createIcons();
 }
 
-// --- 從 Google Sheet URL 下載 CSV 資料 ---
-async function fetchGoogleSheetData(csvUrl, isBackground = false) {
-  if (isBackground) {
-    updateSyncStatus('syncing', '正在背景自動同步...');
-  } else {
-    updateSyncStatus('syncing', '正在同步雲端資料...');
+// 設定中的舊發佈連結只含 115 年，同一本表一律改讀全部年度。
+function configuredSource() {
+  const saved = localStorage.getItem('google_sheet_csv_url')?.trim();
+  if (!saved || saved.split('?')[0] === LEGACY_PUBLISHED_PATH ||
+      saved.startsWith(WORKBOOK_URL + '/') || saved === WORKBOOK_URL) {
+    return DEFAULT_SHEET_URL;
   }
+  const edit = saved.match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([\w-]+)\/edit/);
+  return edit ? 'https://docs.google.com/spreadsheets/d/' + edit[1] + '/export?format=ods' : saved;
+}
 
+function taipeiToday() {
+  const day = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Taipei'}).format(new Date());
+  return new Date(day + 'T00:00:00');
+}
+
+function dayAt(date) {
+  return schedules.get(date.getFullYear())?.months[date.getMonth() + 1]?.[date.getDate()];
+}
+
+function previousDate(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() - 1);
+}
+
+function refreshView() {
+  const year = currentSelectedDate.getFullYear();
+  availableHousekeepers = new Set(schedules.get(year)?.staff);
+  // 前一年最後一晚的房間也可能單獨指定元旦的整理人員。
+  const lastNight = dayAt(new Date(year, 0, 0));
+  for (const value of Object.values(lastNight?.roomRawValues || {})) {
+    collectRoomStaff(value, availableHousekeepers);
+  }
+  populateHousekeeperDropdown();
+  updateDateDisplay();
+  if (isMonthlyView) {
+    populateMonthDropdown();
+    renderMonthlyOverview();
+  } else {
+    renderTodayDashboard();
+  }
+}
+
+function missingDataMessage(date) {
+  if (syncError) return syncError;
+  if (loading) return '正在讀取清房表…';
+  const year = date.getFullYear();
+  return '讀不到 ' + formatDateToYYYYMMDD(date) + ' 的房況，請確認「' +
+    (year - 1911) + '」分頁的 A1 是 ' + year + '，並檢查月份和日期後重新同步。';
+}
+
+async function fetchGoogleSheetData(url, isBackground = false) {
+  const id = ++requestId;
+  loading = true;
+  syncError = '';
+  if (isDemo || !isBackground) {
+    isDemo = false;
+    schedules.clear();
+    renderTodayDashboard();
+    if (isMonthlyView) renderMonthlyOverview();
+  }
+  updateSyncStatus('syncing', isBackground ? '正在背景自動同步...' : '正在同步雲端資料...');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
   try {
-    // 為了防呆，如果使用者複製了整份 Sheet 的 edit 網址而非 pub 網址，我們在 JS 做個貼心的自動置換！
-    let finalUrl = csvUrl;
-    if (csvUrl.includes('/edit') && !csvUrl.includes('pub?output=csv')) {
-      const match = csvUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-      if (match && match[1]) {
-        // 自動轉換成 CSV 匯出網址格式
-        finalUrl = `https://docs.google.com/spreadsheets/d/${match[1]}/export?format=csv`;
-        if (!isBackground) showToast('💡 已貼心為您自動轉換試算表下載格式');
-      }
-    }
-
-    const response = await fetch(finalUrl);
-    if (!response.ok) {
-      throw new Error(`HTTP 錯誤! 狀態碼: ${response.status}`);
-    }
-
-    const text = await response.text();
-    if (!text || text.trim().length === 0) {
-      throw new Error('下載的資料為空，請確認 Google Sheet 發佈設定！');
-    }
-
-    rawSheetData = text;
-    if (!isBackground) {
-      showToast('✅ 雲端資料同步成功！');
-    }
+    const response = await fetch(url, {cache: 'no-store', credentials: 'omit', signal: controller.signal});
+    if (!response.ok) throw new Error('清房表讀取失敗（' + response.status + '）');
+    const next = new URL(url).searchParams.get('format') === 'ods'
+      ? await readWorkbook(await response.arrayBuffer())
+      : readSingleYear(await response.text());
+    if (id !== requestId) return;
+    if (!next.size) throw new Error('找不到年份正確的分頁');
+    schedules = next;
     updateSyncStatus('success', '已同步最新雲端資料');
-    parseCSVToSchedule(rawSheetData);
-
-    // 根據當前所在視圖，動態重繪今日打掃卡片或月總覽排班表
-    if (isMonthlyView) {
-      renderMonthlyOverview();
-    } else {
-      renderTodayDashboard();
-    }
+    if (!isBackground) showToast('✅ 雲端資料同步成功！');
   } catch (error) {
-    console.error('Fetch Error:', error);
-    if (!isBackground) {
-      showToast('❌ 同步失敗，請確認網路或連結是否正確！');
-    }
+    if (id !== requestId) return;
+    schedules.clear();
+    console.error('同步失敗', error);
+    syncError = '無法讀取清房表，請檢查網路、分頁年份與讀取權限，再按立即同步。';
     updateSyncStatus('error', '雲端同步失敗');
-
-    if (!rawSheetData) {
-      showStateMessage('error', error.message);
+    if (!isBackground) showToast('❌ 同步失敗，請重新同步。');
+  } finally {
+    clearTimeout(timeout);
+    if (id === requestId) {
+      loading = false;
+      refreshView();
     }
   }
 }
 
-// --- 核心邏輯：解析 CSV 試算表 (月份網格格式) ---
-function parseCSVToSchedule(csvText) {
-  // 將 CSV 資料按行分割，並相容 Windows/Unix 換行字元
-  const lines = csvText.split(/\r?\n/);
-
-  parsedSchedule = {};
-  availableHousekeepers.clear();
-
-  let currentMonth = null;
-  let currentBlockRows = [];
-
-  // 遍歷每一行，將其劃分為多個月份區塊 (Monthly Blocks)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-
-    // 解析 CSV 儲存格，支援逗號 (,) 與 Tab 鍵 (\t) 兩種分隔符號
-    // 這樣使用者直接在網頁測試貼上時也能完美解析
-    const delimiter = line.includes('\t') ? '\t' : ',';
-    const cells = line.split(delimiter).map(cell => cell.trim().replace(/^"|"$/g, ''));
-
-    if (cells.length === 0) continue;
-
-    const firstCell = cells[0];
-
-    // 🔍 判斷是否為「月份區塊」的開頭：第一格為 1 ~ 12 的數字
-    const parsedMonth = parseInt(firstCell);
-    if (!isNaN(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
-      // 遇到新的月份區塊，先把舊的區塊送去解析
-      if (currentMonth !== null && currentBlockRows.length > 0) {
-        processMonthBlock(currentMonth, currentBlockRows);
-      }
-      // 初始化新月份區塊
-      currentMonth = parsedMonth;
-      currentBlockRows = [cells]; // 存入月份的第一列（包含日期 1-31）
-    } else if (currentMonth !== null) {
-      // 屬於當前月份區塊的後續行
-      currentBlockRows.push(cells);
+// Google 匯出的 ODS 是 ZIP 檔。只讀內容檔，不執行公式，也不用外部解壓縮服務。
+async function workbookXml(buffer) {
+  const zip = new DataView(buffer);
+  const u16 = offset => zip.getUint16(offset, true);
+  const u32 = offset => zip.getUint32(offset, true);
+  let end = zip.byteLength - 22;
+  while (end >= 0 && end >= zip.byteLength - 65557 && u32(end) !== 0x06054b50) end--;
+  if (end < 0 || u32(end) !== 0x06054b50) throw new Error('無效的試算表檔案');
+  const decoder = new TextDecoder();
+  let entry = u32(end + 16);
+  for (let i = 0; i < u16(end + 10); i++) {
+    if (u32(entry) !== 0x02014b50) break;
+    const length = u16(entry + 28);
+    const name = decoder.decode(new Uint8Array(buffer, entry + 46, length));
+    if (name === 'content.xml') {
+      const start = u32(entry + 42);
+      if (u32(start) !== 0x04034b50 || u32(entry + 24) > 32000000) break;
+      const data = start + 30 + u16(start + 26) + u16(start + 28);
+      const bytes = new Uint8Array(buffer, data, u32(entry + 20));
+      if (u16(entry + 10) === 0) return decoder.decode(bytes);
+      if (u16(entry + 10) !== 8) break;
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Response(stream).text();
     }
+    entry += 46 + length + u16(entry + 30) + u16(entry + 32);
   }
+  throw new Error('試算表內容不完整');
+}
 
-  // 不要漏掉最後一個月份區塊的處理
-  if (currentMonth !== null && currentBlockRows.length > 0) {
-    processMonthBlock(currentMonth, currentBlockRows);
+// 只看 A 至 AF（標題與 31 天）。保留空格位置、續住符號、文字和個別備註。
+function sheetRows(table) {
+  const rows = [];
+  for (const row of table.getElementsByTagName('table:table-row')) {
+    const cells = [];
+    for (const cell of row.children) {
+      if (!['table:table-cell', 'table:covered-table-cell'].includes(cell.tagName)) continue;
+      const count = Number(cell.getAttribute('table:number-columns-repeated') || 1);
+      const value = Array.from(cell.getElementsByTagName('text:p'), p => p.textContent).join('\n').trim();
+      for (let i = 0; i < count && cells.length < 32; i++) cells.push(value);
+      if (cells.length === 32) break;
+    }
+    // 空白列不影響以月份為單位的解析，A1 則必須是工作表的第一格。
+    if (!rows.length || cells[0]) rows.push(cells);
   }
+  return rows;
+}
 
-  // 更新房務人員下拉選單
-  populateHousekeeperDropdown();
+async function readWorkbook(buffer) {
+  const xml = new DOMParser().parseFromString(await workbookXml(buffer), 'application/xml');
+  if (xml.querySelector('parsererror')) throw new Error('試算表格式不正確');
+  const years = new Map();
+  for (const sheet of xml.getElementsByTagName('table:table')) {
+    const name = sheet.getAttribute('table:name');
+    if (!/^\d{3}$/.test(name)) continue;
+    const year = Number(name) + 1911;
+    const rows = sheetRows(sheet);
+    if (Number(rows[0]?.[0]) !== year) continue;
+    const schedule = parseYear(year, rows);
+    if (Object.keys(schedule.months).length) years.set(year, schedule);
+  }
+  return years;
+}
+
+// 相容自訂的單年 CSV 及示範資料，絕不把它套用到其他年份。
+function readSingleYear(text) {
+  const rows = text.trim().split(/\r?\n/).map(line =>
+    line.split(line.includes('\t') ? '\t' : ',').map(cell => cell.trim().replace(/^"|"$/g, '')));
+  const year = Number(rows[0][0]);
+  if (!/^\d{4}$/.test(rows[0][0])) throw new Error('請在 A1 填入西元年份');
+  const schedule = parseYear(year, rows);
+  return new Map(Object.keys(schedule.months).length ? [[year, schedule]] : []);
+}
+
+function parseYear(year, rows) {
+  const schedule = {year, months: {}, staff: new Set()};
+  let month;
+  let block = [];
+  for (const row of rows.slice(1)) {
+    const match = row[0]?.match(/^([1-9]|1[0-2])月?$/);
+    if (match) {
+      if (month) processMonthBlock(schedule, month, block);
+      month = Number(match[1]);
+      block = [];
+    }
+    if (month && row[0]) block.push(row);
+  }
+  if (month) processMonthBlock(schedule, month, block);
+  return schedule;
+}
+
+function collectRoomStaff(value, staff) {
+  const names = value.replace(/[(（[［{｛].*?[)）\]］}｝]/gs, '').slice(1).replace(/^[:：\s-]+/, '');
+  names.split(/[\/|、&]/).map(name => name.trim()).filter(Boolean).forEach(name => staff.add(name));
 }
 
 /**
@@ -453,46 +531,26 @@ function parseCSVToSchedule(csvText) {
  * @param {number} month 月份數字 (1-12)
  * @param {Array<Array<string>>} rows 該月份區塊的所有列資料
  */
-function processMonthBlock(month, rows) {
+function processMonthBlock(schedule, month, rows) {
   // 第一列為日期標題 [month, '1', '2', '3', ..., '31']
   const dateHeader = rows[0];
 
   // 尋找包含「星期」的列
   const weekdayRow = rows.find(r => r[0] === '星期');
 
-  // 尋找包含「大」、「小」、「人員」的列
-  const largeRow = rows.find(r => r[0] === '大');
-  const smallRow = rows.find(r => r[0] === '小');
+  // 大小間數由房況計算。Google 匯出 ODS 時，COUNTIF 可能將同一房間重複計入。
   const staffRow = rows.find(r => r[0] === '人員');
 
-  // 尋找所有的房間列（房號通常是三位數的純數字，例如 201, 202, 301, 302）
-  const roomRows = rows.filter(r => {
-    const roomNum = parseInt(r[0]);
-    return !isNaN(roomNum) && r[0].length >= 3 && r[0] !== String(month);
-  });
-
-  // 如果連日期標題都沒有，就無法解析
-  if (!dateHeader) return;
-
-  // 建立此月份的排班資料庫
-  if (!parsedSchedule[month]) {
-    parsedSchedule[month] = {};
-  }
-
-  // 遍歷 1 到 31 日的每一欄
-  // 從 index 1 開始（index 0 是列名稱如 201、人員、大）
+  const roomRows = rows.filter(r => /^\d{3}$/.test(r[0]));
+  if (!dateHeader || !roomRows.length) return;
+  const lastDay = new Date(schedule.year, month, 0).getDate();
+  const days = {};
   for (let colIdx = 1; colIdx < dateHeader.length; colIdx++) {
-    const dayStr = dateHeader[colIdx];
-    const day = parseInt(dayStr);
-
-    // 如果這欄不是有效日期，則跳過
-    if (isNaN(day) || day < 1 || day > 31) continue;
-
-    // 初始化此月份中，這一天的具體排班結構
-    parsedSchedule[month][day] = {
+    const day = Number(dateHeader[colIdx]);
+    if (!Number.isInteger(day) || day < 1 || day > lastDay) continue;
+    schedule.months[month] = days;
+    days[day] = {
       weekday: weekdayRow ? weekdayRow[colIdx] : "",
-      largeCount: largeRow ? parseInt(largeRow[colIdx]) || 0 : 0,
-      smallCount: smallRow ? parseInt(smallRow[colIdx]) || 0 : 0,
       todayStaffName: staffRow ? staffRow[colIdx] || "" : "",
       roomRawValues: {} // 儲存房號當天的原始狀態代號 (用於隔日打掃邏輯)
     };
@@ -502,33 +560,19 @@ function processMonthBlock(month, rows) {
       const roomNum = r[0];
       const taskCode = r[colIdx] ? r[colIdx].trim() : "";
       if (taskCode && taskCode !== "0") {
-        parsedSchedule[month][day].roomRawValues[roomNum] = taskCode;
-
-        // 智慧提取房間格子中的指定負責人，加入全域人員清單中
-        let cleanValue = taskCode.replace(/[(（[［{｛].*?[)）\]］}｝]/g, '').trim();
-        const remains = cleanValue.substring(1).trim();
-        if (remains) {
-          const parsedName = remains.replace(/^[:：\s-]+/, '').trim();
-          if (parsedName && parsedName !== "-" && parsedName !== "/") {
-            // 支援多人名字分割
-            const splitNames = parsedName.split(/[\/|、&]/);
-            splitNames.forEach(name => {
-              const cleanName = name.trim();
-              if (cleanName) availableHousekeepers.add(cleanName);
-            });
-          }
-        }
+        days[day].roomRawValues[roomNum] = taskCode;
+        collectRoomStaff(taskCode, schedule.staff);
       }
     });
 
-    // 取得今天這欄被指派的房務員名字，並加入全域集合中
+    // 整理人員按年度分開收集
     let assignedStaff = staffRow ? staffRow[colIdx] || "" : "";
     if (assignedStaff && assignedStaff !== "-" && assignedStaff !== "/") {
       // 處理多人共用字串，如 "姐/華" 則分割為獨立名字
       const splitStaff = assignedStaff.split(/[\/|、&]/);
       splitStaff.forEach(name => {
         const cleanName = name.trim();
-        if (cleanName) availableHousekeepers.add(cleanName);
+        if (cleanName) schedule.staff.add(cleanName);
       });
     }
   }
@@ -588,41 +632,45 @@ function showStateMessage(state, extraInfo = '') {
     titleEl.textContent = '今日無房務排班資料';
     descEl.textContent = `在 ${formatDateToYYYYMMDD(currentSelectedDate)} 這一天，排班表上沒有安排任何房間整理任務，或是當天被標記為休息。`;
     actionArea.classList.add('hidden');
-  } else if (state === 'error') {
-    titleEl.textContent = '資料解析失敗';
-    descEl.textContent = `無法解析您的 Google Sheet CSV。請確認是否已正確將其「發佈到網路」並且格式選擇了「CSV」。\n錯誤詳情: ${extraInfo}`;
-    actionArea.classList.remove('hidden');
+  } else if (state === 'unavailable') {
+    titleEl.textContent = loading ? '正在讀取清房表' : '房務資料未齊';
+    descEl.textContent = extraInfo;
+    actionArea.classList.add('hidden');
   }
+}
+
+// 房務人員和備註可包含引號、換行和符號，顯示或帶入編輯按鈕時必須保持原文。
+function escapeHtml(value) {
+  const span = document.createElement('span');
+  span.textContent = value;
+  return span.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// 包含元旦在內，一律以實際房號計算，避免年度分頁首欄的手填統計與卡片不一致。
+function countCheckouts(previousDay) {
+  const codes = Object.values(previousDay.roomRawValues);
+  return {
+    large: codes.filter(value => value.startsWith('2')).length,
+    small: codes.filter(value => value.startsWith('1')).length
+  };
 }
 
 // --- 核心渲染：依據日期與篩選條件繪製房務卡片與統計數值 ---
 function renderTodayDashboard() {
-  const month = currentSelectedDate.getMonth() + 1;
-  const day = currentSelectedDate.getDate();
-
-  // 檢查資料庫是否有該月份與該日期的資料
-  const dayData = parsedSchedule[month] ? parsedSchedule[month][day] : null;
-
-  if (!dayData) {
-    // 歸零儀表板數值
-    statTotalRoomsEl.textContent = '0';
-    statLargeCountEl.textContent = '0';
-    statSmallCountEl.textContent = '0';
-    showStateMessage('no_data');
+  const yesterday = previousDate(currentSelectedDate);
+  const dayData = dayAt(currentSelectedDate);
+  const yesterdayData = dayAt(yesterday);
+  if (!dayData || !yesterdayData) {
+    statTotalRoomsEl.textContent = statLargeCountEl.textContent = statSmallCountEl.textContent = '—';
+    document.getElementById('grid-clean').replaceChildren();
+    document.getElementById('grid-stayover').replaceChildren();
+    showStateMessage('unavailable', missingDataMessage(dayData ? yesterday : currentSelectedDate));
     return;
   }
 
-  // 1. 更新大/小退房儀表板統計數值 (讀取今日 Day D 欄位)
-  statLargeCountEl.textContent = dayData.largeCount;
-  statSmallCountEl.textContent = dayData.smallCount;
-
-  // 2. 智慧日期偏移：抓取「昨天 Day D-1」的房間狀態，作為「今天 Day D」的打掃任務
-  const yesterday = new Date(currentSelectedDate);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const prevMonth = yesterday.getMonth() + 1;
-  const prevDay = yesterday.getDate();
-
-  const yesterdayData = parsedSchedule[prevMonth] ? parsedSchedule[prevMonth][prevDay] : null;
+  const totals = countCheckouts(yesterdayData);
+  statLargeCountEl.textContent = totals.large;
+  statSmallCountEl.textContent = totals.small;
   const todayStaff = dayData.todayStaffName || "未分配";
 
   let todayRooms = [];
@@ -719,6 +767,8 @@ function renderTodayDashboard() {
 
   // 4. 判斷是否有任何房間資訊
   if (filteredRooms.length === 0) {
+    document.getElementById('grid-clean').replaceChildren();
+    document.getElementById('grid-stayover').replaceChildren();
     showStateMessage('no_data');
     return;
   }
@@ -780,7 +830,7 @@ function renderTodayDashboard() {
             <div class="room-meta">
               <span class="meta-housekeeper" ${staffStyleAttr}>
                 <i data-lucide="user"></i>
-                <span>負責人：${room.housekeeper}</span>
+                <span>負責人：${escapeHtml(room.housekeeper)}</span>
               </span>
               ${room.isNewCheckIn ? `
                 <span class="meta-checkin">
@@ -791,7 +841,7 @@ function renderTodayDashboard() {
               ${room.memo ? `
                 <span class="meta-memo">
                   <i data-lucide="message-square"></i>
-                  <span>備註：${room.memo}</span>
+                  <span>備註：${escapeHtml(room.memo)}</span>
                 </span>
               ` : ''}
             </div>
@@ -801,9 +851,9 @@ function renderTodayDashboard() {
           <span class="status-badge">今日打掃</span>
           <button class="btn-edit-room btn-edit-room-trigger" 
                   data-room="${room.roomNumber}" 
-                  data-housekeeper="${room.housekeeper}" 
-                  data-memo="${room.memo}" 
-                  data-raw-value="${room.rawValue || room.taskCode}"
+                  data-housekeeper="${escapeHtml(room.housekeeper)}"
+                  data-memo="${escapeHtml(room.memo)}"
+                  data-raw-value="${escapeHtml(room.rawValue || room.taskCode)}"
                   title="編輯房務資料">
             <i data-lucide="edit-3"></i>
           </button>
@@ -837,7 +887,7 @@ function renderTodayDashboard() {
               ${room.memo ? `
                 <span class="meta-memo">
                   <i data-lucide="message-square"></i>
-                  <span>備註：${room.memo}</span>
+                  <span>備註：${escapeHtml(room.memo)}</span>
                 </span>
               ` : ''}
             </div>
@@ -847,9 +897,9 @@ function renderTodayDashboard() {
           <span class="status-badge">避免誤入</span>
           <button class="btn-edit-room btn-edit-room-trigger" 
                   data-room="${room.roomNumber}" 
-                  data-housekeeper="${room.housekeeper}" 
-                  data-memo="${room.memo}" 
-                  data-raw-value="${room.rawValue || room.taskCode}"
+                  data-housekeeper="${escapeHtml(room.housekeeper)}"
+                  data-memo="${escapeHtml(room.memo)}"
+                  data-raw-value="${escapeHtml(room.rawValue || room.taskCode)}"
                   title="編輯房務資料">
             <i data-lucide="edit-3"></i>
           </button>
@@ -912,59 +962,36 @@ function toggleViewMode(forceState = null) {
   lucide.createIcons();
 }
 
-/**
- * 📅 動態生成月份下拉選單（僅列出試算表中有排班資料的月份）
- */
+// 沿用原本的月份選單，只在選項加上年度，讓兩年的同一個月可以分開選。
 function populateMonthDropdown() {
-  const currentVal = monthlyMonthSelectEl.value;
-  monthlyMonthSelectEl.innerHTML = '';
-
-  // 獲取排班資料中所有有資料的月份
-  const availableMonths = Object.keys(parsedSchedule).map(m => parseInt(m)).sort((a, b) => a - b);
-
-  if (availableMonths.length === 0) {
-    // 防呆：若無資料，預設加入當前月份
-    const currentMonth = currentSelectedDate.getMonth() + 1;
-    const option = document.createElement('option');
-    option.value = currentMonth;
-    option.textContent = `${currentMonth} 月`;
-    monthlyMonthSelectEl.appendChild(option);
-  } else {
-    availableMonths.forEach(m => {
-      const option = document.createElement('option');
-      option.value = m;
-      option.textContent = `${m} 月排班表`;
-      monthlyMonthSelectEl.appendChild(option);
-    });
-  }
-
-  // 預設選取當前瀏覽日期所屬的月份
+  const activeYear = currentSelectedDate.getFullYear();
   const activeMonth = currentSelectedDate.getMonth() + 1;
-  if (availableMonths.includes(activeMonth)) {
-    monthlyMonthSelectEl.value = activeMonth;
-  } else if (availableMonths.length > 0) {
-    monthlyMonthSelectEl.value = availableMonths[0];
+  const years = new Set([...schedules.keys(), activeYear]);
+  monthlyMonthSelectEl.replaceChildren();
+  for (const year of [...years].sort((a, b) => b - a)) {
+    const months = new Set(Object.keys(schedules.get(year)?.months || {}).map(Number));
+    if (year === activeYear) months.add(activeMonth);
+    for (const month of [...months].sort((a, b) => a - b)) {
+      const option = document.createElement('option');
+      option.value = year + '-' + month;
+      option.textContent = (year - 1911) + '年' + month + '月';
+      monthlyMonthSelectEl.appendChild(option);
+    }
   }
+  monthlyMonthSelectEl.value = activeYear + '-' + activeMonth;
 }
 
 /**
  * 📊 渲染整個月的日期、星期、大/小數量與負責人員清單 (支援人員過濾與專屬班表)
  */
 function renderMonthlyOverview() {
-  const selectedMonth = parseInt(monthlyMonthSelectEl.value);
-  if (isNaN(selectedMonth)) return;
-
-  const selectedHousekeeper = monthlyHousekeeperSelectEl.value; // 'ALL' 或者是特定名字如 '姐'
-
-  // 1. 更新清單標題
-  if (selectedHousekeeper === 'ALL') {
-    monthlyListTitleEl.textContent = `${selectedMonth} 月排班明細`;
-  } else {
-    monthlyListTitleEl.textContent = `${selectedMonth} 月排班明細 (👤 ${selectedHousekeeper} 的個人專屬班表)`;
-  }
-
   const year = currentSelectedDate.getFullYear();
-  // 計算該月份 the 總天數 (例如 5月為 31天)
+  const selectedMonth = currentSelectedDate.getMonth() + 1;
+  const selectedHousekeeper = monthlyHousekeeperSelectEl.value;
+  const label = (year - 1911) + ' 年 ' + selectedMonth + ' 月排班明細';
+  monthlyListTitleEl.textContent = selectedHousekeeper === 'ALL'
+    ? label : label + ' (👤 ' + selectedHousekeeper + ' 的個人專屬班表)';
+  let missingDate = null;
   const daysInMonth = new Date(year, selectedMonth, 0).getDate();
 
   let totalLarge = 0;
@@ -973,30 +1000,23 @@ function renderMonthlyOverview() {
   monthlyDaysListEl.innerHTML = '';
 
   // 2. 獲取今天系統時間的日期，供「今日標記」使用
-  const today = new Date();
+  const today = taipeiToday();
   const todayYear = today.getFullYear();
   const todayMonth = today.getMonth() + 1;
   const todayDay = today.getDate();
 
   // 3. 循序生成 1 號到當月最後一天的清單
   for (let d = 1; d <= daysInMonth; d++) {
-    // 檢查當天是否有排班資料 (Day D)
-    const dayData = parsedSchedule[selectedMonth] && parsedSchedule[selectedMonth][d]
-      ? parsedSchedule[selectedMonth][d]
-      : null;
-
-    if (!dayData) continue;
-
-    // 取得當天的基本數值與預設人員
-    const weekday = dayData.weekday || getWeekdayName(year, selectedMonth, d);
+    const date = new Date(year, selectedMonth - 1, d);
+    const yesterdayDate = previousDate(date);
+    const dayData = dayAt(date);
+    const yesterdayData = dayAt(yesterdayDate);
+    if (!dayData || !yesterdayData) {
+      if (!missingDate) missingDate = dayData ? yesterdayDate : date;
+      continue;
+    }
+    const weekday = getWeekdayName(year, selectedMonth, d);
     const todayStaff = dayData.todayStaffName || "";
-
-    // 智慧日期偏移：抓取「昨天 Day D-1」的房間狀態，來統計「今天 Day D」的打掃任務
-    const yesterdayDate = new Date(year, selectedMonth - 1, d - 1);
-    const prevMonth = yesterdayDate.getMonth() + 1;
-    const prevDay = yesterdayDate.getDate();
-
-    const yesterdayData = parsedSchedule[prevMonth] ? parsedSchedule[prevMonth][prevDay] : null;
 
     let dayLargeCount = 0;
     let daySmallCount = 0;
@@ -1115,7 +1135,7 @@ function renderMonthlyOverview() {
         const staffStyleAttr = staffColor
           ? `style="background-color: ${staffColor.bg} !important; color: ${staffColor.text} !important; border: 1px solid ${staffColor.border} !important; display: inline-block; margin-right: 4px; margin-bottom: 2px;"`
           : 'style="display: inline-block; margin-right: 4px; margin-bottom: 2px;"';
-        return `<span class="monthly-staff-badge" ${staffStyleAttr}>${staff}</span>`;
+        return `<span class="monthly-staff-badge" ${staffStyleAttr}>${escapeHtml(staff)}</span>`;
       }).join('');
     } else {
       staffBadgesHTML = `<span style="color:#b5af9f;">-</span>`;
@@ -1167,9 +1187,14 @@ function renderMonthlyOverview() {
     monthlyDaysListEl.appendChild(row);
   }
 
-  // 7. 更新月總覽上方累計大/小統計面板
-  monthlyLargeCountEl.textContent = totalLarge;
-  monthlySmallCountEl.textContent = totalSmall;
+  // 資料不齊時保留可查的明細，避免將部分合計誤認成整月總數。
+  if (missingDate) {
+    const warning = document.createElement('p');
+    warning.textContent = missingDataMessage(missingDate);
+    monthlyDaysListEl.prepend(warning);
+  }
+  monthlyLargeCountEl.textContent = missingDate ? '—' : totalLarge;
+  monthlySmallCountEl.textContent = missingDate ? '—' : totalSmall;
 
   // 重新渲染 Lucide 圖標
   lucide.createIcons();
@@ -1431,12 +1456,20 @@ function saveRoomEditData() {
   const code = rawValue && rawValue.length > 0 ? rawValue.charAt(0) : '2';
 
   // 智慧日期偏移：看板上的「今日打掃」(Day D)，在試算表上其實是修改「昨日」(Day D-1) 的儲存格！
-  const targetDate = new Date(currentSelectedDate);
-  targetDate.setDate(targetDate.getDate() - 1);
+  const targetDate = previousDate(currentSelectedDate);
   const targetDateStr = formatDateToYYYYMMDD(targetDate);
+  if (editModalDateEl.textContent !== formatDateToYYYYMMDD(currentSelectedDate) ||
+      !dayAt(currentSelectedDate) || dayAt(targetDate)?.roomRawValues[roomNum] !== rawValue) {
+    showToast('房況或日期已變更，請關閉後重新選取房間。');
+    return;
+  }
+  if (!isDemo && configuredSource() !== DEFAULT_SHEET_URL) {
+    showToast('自訂資料來源僅供查閱，請至對應試算表編輯。');
+    return;
+  }
 
   // 💡 模擬示範模式：如果沒有填寫 GAS 寫入網址，則以模擬方式在前端進行示範更新
-  if (!DEFAULT_GAS_URL || DEFAULT_GAS_URL === "您的_GAS_網頁應用程式網址" || DEFAULT_GAS_URL.trim() === "") {
+  if (isDemo || !DEFAULT_GAS_URL || DEFAULT_GAS_URL === "您的_GAS_網頁應用程式網址" || DEFAULT_GAS_URL.trim() === "") {
     simulateDemoSave(targetDateStr, roomNum, code, housekeeper, memo);
     return;
   }
@@ -1472,6 +1505,7 @@ function saveRoomEditData() {
     body: JSON.stringify({
       password: password,
       date: targetDateStr,
+      sheetName: String(targetDate.getFullYear() - 1911),
       room: roomNum,
       newValue: newValue
     })
@@ -1486,10 +1520,7 @@ function saveRoomEditData() {
         closeEditModal();
 
         // 自動重新觸發下載最新試算表資料
-        const savedUrl = localStorage.getItem('google_sheet_csv_url') || DEFAULT_CSV_URL;
-        if (savedUrl) {
-          fetchGoogleSheetData(savedUrl);
-        }
+        fetchGoogleSheetData(configuredSource());
       } else {
         showToast(`❌ 儲存失敗：${data.error}`);
         if (data.error.includes('安全驗證失敗') || data.error.includes('密碼')) {
@@ -1534,13 +1565,8 @@ function simulateDemoSave(targetDateStr, roomNum, code, housekeeper, memo) {
     }
 
     // 更新本地快照
-    const targetDateObj = new Date(targetDateStr);
-    const m = targetDateObj.getMonth() + 1;
-    const d = targetDateObj.getDate();
-
-    if (parsedSchedule[m] && parsedSchedule[m][d]) {
-      parsedSchedule[m][d].roomRawValues[roomNum] = newValue;
-    }
+    const target = dayAt(new Date(targetDateStr + 'T00:00:00'));
+    if (target && isDemo) target.roomRawValues[roomNum] = newValue;
 
     showToast(`💾 [示範模式] 已模擬更新！房號 ${roomNum} 的資料已更新。`);
     closeEditModal();
