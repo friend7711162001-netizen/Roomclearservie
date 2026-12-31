@@ -1458,6 +1458,7 @@ function saveRoomEditData() {
   // 智慧日期偏移：看板上的「今日打掃」(Day D)，在試算表上其實是修改「昨日」(Day D-1) 的儲存格！
   const targetDate = previousDate(currentSelectedDate);
   const targetDateStr = formatDateToYYYYMMDD(targetDate);
+  const sheetName = String(targetDate.getFullYear() - 1911);
   if (editModalDateEl.textContent !== formatDateToYYYYMMDD(currentSelectedDate) ||
       !dayAt(currentSelectedDate) || dayAt(targetDate)?.roomRawValues[roomNum] !== rawValue) {
     showToast('房況或日期已變更，請關閉後重新選取房間。');
@@ -1505,7 +1506,8 @@ function saveRoomEditData() {
     body: JSON.stringify({
       password: password,
       date: targetDateStr,
-      sheetName: String(targetDate.getFullYear() - 1911),
+      sheetName,
+      expectedValue: rawValue,
       room: roomNum,
       newValue: newValue
     })
@@ -1515,15 +1517,19 @@ function saveRoomEditData() {
       return res.json();
     })
     .then(data => {
-      if (data.success) {
-        showToast(`💾 儲存成功！房號 ${roomNum} 的試算表已完成同步。`);
+      if (data.success && data.verified && data.sheetName === sheetName &&
+          data.date === targetDateStr && data.room === roomNum) {
+        showToast(`💾 已確認 ${sheetName} 年 ${roomNum} 房儲存成功。`);
         closeEditModal();
 
-        // 自動重新觸發下載最新試算表資料
-        fetchGoogleSheetData(configuredSource());
+        const previous = dayAt(targetDate);
+        if (previous) previous.roomRawValues[roomNum] = newValue;
+        refreshView();
+        fetchGoogleSheetData(configuredSource(), true);
       } else {
-        showToast(`❌ 儲存失敗：${data.error}`);
-        if (data.error.includes('安全驗證失敗') || data.error.includes('密碼')) {
+        const message = data.error || '未確認寫入位置，請先核對試算表。';
+        showToast(`❌ ${message}`);
+        if (message.includes('安全驗證失敗') || message.includes('密碼')) {
           // 若密碼錯誤，則清除本地儲存，引導重新登入
           localStorage.removeItem('admin_password');
           initAdminMode();
